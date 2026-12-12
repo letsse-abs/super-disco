@@ -1,0 +1,111 @@
+# Run the server-hosted automation bundle on GitHub Actions.
+#
+# This repository should contain ONLY this workflow file.
+# The automation code itself lives on your server behind the MFA bundle
+# server (server/app.py). Required repository secrets:
+#   AUTOMATION_ZIP_URL    e.g. https://your-server.example/download
+#   TELEGRAM_BOT_TOKEN    Telegram bot token
+#   TELEGRAM_CHAT_ID      Chat id to receive output/hername.txt
+#
+# Dispatch flow: enter the current 6-digit MFA code + how many times to run.
+# The runner fetches the bundle (server validates the code), runs it, sends
+# output/hername.txt to Telegram, then deletes the fetched script.
+
+name: Run Automation (MFA Bundle)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mfa_code:
+        description: "Current 6-digit MFA code (authenticator app, 30s)"
+        required: true
+        type: string
+      times:
+        description: "How many times to run the automation"
+        required: true
+        type: number
+        default: 1
+
+concurrency:
+  group: run-automation
+  cancel-in-progress: false
+
+jobs:
+  run-automation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AUTOMATION_ZIP_URL: ${{ secrets.AUTOMATION_ZIP_URL }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      MFA_CODE: ${{ inputs.mfa_code }}
+      RUN_TIMES: ${{ inputs.times }}
+
+    steps:
+      - name: Fetch automation bundle (MFA required)
+        run: |
+          set -euo pipefail
+          if [ -z "${AUTOMATION_ZIP_URL}" ] || [ -z "${MFA_CODE}" ]; then
+            echo "Missing AUTOMATION_ZIP_URL secret or MFA code input." >&2
+            exit 1
+          fi
+          curl -fsSL -H "X-MFA-Code: ${MFA_CODE}" -o automation.zip "${AUTOMATION_ZIP_URL}"
+          mkdir -p automation
+          unzip -o -q automation.zip -d automation
+          rm -f automation.zip
+          test -f automation/automate_workflow.py
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python3 -m pip install --quiet "websockets>=14"
+
+      - name: Locate Chrome
+        run: |
+          set -euo pipefail
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "${candidate}" >/dev/null 2>&1; then
+              echo "CHROME_PATH=$(command -v "${candidate}")" >> "${GITHUB_ENV}"
+              break
+            fi
+          done
+          echo "CHROME_NO_SANDBOX=1" >> "${GITHUB_ENV}"
+          echo "CHROME_DISABLE_DEV_SHM=1" >> "${GITHUB_ENV}"
+
+      - name: Run automation
+        id: run-automation
+        continue-on-error: true
+        run: |
+          cd automation
+          python3 automate_workflow.py --headless --non-interactive --cookie-timeout 30 -t "${RUN_TIMES}"
+
+      - name: Send hername.txt via Telegram
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -s automation/output/hername.txt ]; then
+            echo "No output/hername.txt produced; nothing to send." >&2
+            exit 0
+          fi
+          if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+            echo "Missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID secrets." >&2
+            exit 1
+          fi
+          curl -fsS \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "document=@automation/output/hername.txt" \
+            -F "caption=Automation finished (times=${RUN_TIMES})" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument"
+
+      - name: Delete fetched automation script
+        if: always()
+        run: |
+          rm -rf automation automation.zip
+
+      - name: Fail job if automation failed
+        if: always() && steps.run-automation.outcome == 'failure'
+        run: exit 1
+        
