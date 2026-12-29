@@ -75,12 +75,79 @@ jobs:
           echo "CHROME_NO_SANDBOX=1" >> "${GITHUB_ENV}"
           echo "CHROME_DISABLE_DEV_SHM=1" >> "${GITHUB_ENV}"
 
-      - name: Run automation
+      - name: Install Cloudflare WARP
+        run: |
+          set -euo pipefail
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+            | sudo gpg --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          warp-cli --accept-tos registration new || warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy || true
+          warp-cli --accept-tos proxy port 40000 || true
+          warp-cli --accept-tos connect || true
+          sleep 2
+          warp-cli --accept-tos status || true
+
+      - name: Run automation (WARP, rotating endpoint every 10 successes)
         id: run-automation
         continue-on-error: true
+        env:
+          WARP_ROTATE_EVERY: "10"
+          WARP_PROXY: "http://127.0.0.1:40000"
         run: |
+          set -uo pipefail
           cd automation
-          python3 automate_workflow.py --headless --non-interactive --cookie-timeout 30 -t "${RUN_TIMES}"
+          export CHROME_PROXY="${WARP_PROXY}"
+          export HTTPS_PROXY="${WARP_PROXY}" HTTP_PROXY="${WARP_PROXY}" ALL_PROXY="${WARP_PROXY}"
+          export https_proxy="${WARP_PROXY}" http_proxy="${WARP_PROXY}" all_proxy="${WARP_PROXY}"
+          export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+          total="${RUN_TIMES:-1}"
+          remaining="${total}"
+          batch=0
+          overall_rc=0
+          while [ "${remaining}" -gt 0 ]; do
+            batch=$((batch + 1))
+            marker="${GITHUB_WORKSPACE:-.}/warp-rotate-${batch}.flag"
+            rm -f "${marker}"
+            : > "${GITHUB_WORKSPACE:-.}/automation-run.log"
+            set +e
+            python3 automate_workflow.py --headless --non-interactive --cookie-timeout 30 \
+              -t "${remaining}" \
+              --rotate-after-successes "${WARP_ROTATE_EVERY}" \
+              --rotate-marker-file "${marker}" \
+              --fail-fast-rejections 3 2>&1 | tee -a "${GITHUB_WORKSPACE:-.}/automation-run.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            cat "${GITHUB_WORKSPACE:-.}/automation-run.log" >> "${GITHUB_WORKSPACE:-.}/automation-all.log" || true
+            done_here=$(grep -c "completed; Chrome closed" "${GITHUB_WORKSPACE:-.}/automation-run.log" 2>/dev/null || echo 0)
+            failed_here=$(grep -cE "exceeded .*that run's Chrome was closed|failed \(.*\); that run's Chrome was closed" "${GITHUB_WORKSPACE:-.}/automation-run.log" 2>/dev/null || echo 0)
+            echo "Batch ${batch}: completed=${done_here} failed=${failed_here} rc=${rc} remaining_before=${remaining}"
+            remaining=$((remaining - done_here - failed_here))
+            if [ "${rc}" -eq 0 ] && [ "${remaining}" -le 0 ]; then
+              break
+            fi
+            if [ "${done_here}" = "0" ] && [ "${failed_here}" = "0" ] && [ -s "${marker}" ]; then
+              echo "Rotation marker seen without counted runs; rotating anyway."
+            fi
+            if [ "${remaining}" -le 0 ]; then
+              if [ "${rc}" -ne 0 ]; then overall_rc=1; fi
+              break
+            fi
+            if [ "${failed_here}" -ge 3 ] && [ "${done_here}" = "0" ]; then
+              echo "Egress appears blocked (3 consecutive failures, 0 successes); rotating WARP endpoint and retrying remaining runs."
+            fi
+            echo "Rotating Cloudflare WARP endpoint..."
+            warp-cli --accept-tos disconnect || true
+            sleep 1
+            warp-cli --accept-tos connect || true
+            sleep 2
+            warp-cli --accept-tos status || true
+            if [ "${rc}" -ne 0 ]; then overall_rc=1; fi
+          done
+          exit "${overall_rc}"
 
       - name: Send hername.txt via Telegram
         if: always()
@@ -108,4 +175,3 @@ jobs:
       - name: Fail job if automation failed
         if: always() && steps.run-automation.outcome == 'failure'
         run: exit 1
-        
